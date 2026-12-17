@@ -109,34 +109,66 @@ class RocketChatAPI:
                 self.logger.error(f"{method} {endpoint} error: {e}")
                 raise
 
+PAGE_SIZE = 100  # Rocket.Chat caps "count" at API_Upper_Count_Limit (100 by default)
+
+
+async def fetch_all(endpoint: str, key: str, params: dict | None = None) -> list:
+    """Fetch every page of a paginated Rocket.Chat list endpoint.
+
+    Without "count"/"offset" Rocket.Chat returns only the first page
+    (API_Default_Count, 50 by default), so lists get silently truncated.
+    """
+    items: list = []
+    offset = 0
+    while True:
+        page_params = dict(params or {}, count=PAGE_SIZE, offset=offset)
+        result = await rocket_client.async_request("GET", endpoint, params=page_params)
+        if not result.get('success'):
+            raise Exception(result.get('error', f'{endpoint} failed'))
+        page = result.get(key, [])
+        items.extend(page)
+        offset += len(page)
+        total = result.get('total')
+        if not page or (total is not None and offset >= total):
+            break
+    return items
+
+
+def matches(name_filter: str | None, *values) -> bool:
+    """Case-insensitive substring match of name_filter against any of values."""
+    if not name_filter:
+        return True
+    needle = name_filter.lower()
+    return any(needle in (v or '').lower() for v in values)
+
+
 @mcp.tool()
-async def list_users() -> str:
-    """List all users available to the user."""
-    main_logger.info("list_users called")
+async def list_users(name: str | None = None) -> str:
+    """List all users available to the user.
+
+    Args:
+        name: Optional case-insensitive substring to filter by username or display name
+    """
+    main_logger.info(f"list_users called, name filter: {name}")
     
     if not rocket_client:
         main_logger.error("RocketChat client not initialized")
         return "RocketChat client not initialized"
     
     try:
-        result = await rocket_client.async_request("GET", "users.list")
-        if result.get('success') and 'users' in result:
-            users = result['users']
-            main_logger.info(f"Retrieved {len(users)} users")
-            
-            if not users:
-                return "No users found"
-            
-            # Renvoyer le username, emails, name
-            users_list = ""
-            for user in users:
-                user_info = f"Username: {user.get('username', 'N/A')}\nEmail: {user.get('emails', [{}])[0].get('address', 'N/A') if user.get('emails') else 'N/A'}\nName: {user.get('name', 'N/A')}\n"
-                users_list += user_info
-            return "Available users:\n" + users_list
-        else:
-            error_msg = result.get('error', 'Unknown error')
-            main_logger.error(f"Failed to list users: {error_msg}")
-            return f"Failed to list users: {error_msg}"
+        users = await fetch_all("users.list", "users")
+        main_logger.info(f"Retrieved {len(users)} users")
+        users = [u for u in users if matches(name, u.get('username'), u.get('name'))]
+
+        if not users:
+            return "No users found"
+
+        # Renvoyer le username, emails, name
+        users_list = ""
+        for user in users:
+            user_info = f"Username: {user.get('username', 'N/A')}\nEmail: {user.get('emails', [{}])[0].get('address', 'N/A') if user.get('emails') else 'N/A'}\nName: {user.get('name', 'N/A')}\n"
+            users_list += user_info
+        return "Available users:\n" + users_list
     except Exception as e:
         main_logger.error(f"Error listing users: {str(e)}")
         return f"Error listing users: {str(e)}"
@@ -173,65 +205,62 @@ async def send_message_in_channel(channel: str, text: str) -> str:
         return f"Error sending message: {str(e)}"
 
 @mcp.tool()
-async def list_channels() -> str:
-    """List all channels available to the user."""
-    main_logger.info("list_channels called")
+async def list_channels(name: str | None = None) -> str:
+    """List all channels available to the user.
+
+    Args:
+        name: Optional case-insensitive substring to filter channels by name
+    """
+    main_logger.info(f"list_channels called, name filter: {name}")
     
     if not rocket_client:
         main_logger.error("RocketChat client not initialized")
         return "RocketChat client not initialized"
     
     try:
-        result = await rocket_client.async_request("GET", "channels.list")
-        if result.get('success') and 'channels' in result:
-            channels = result['channels']
-            main_logger.info(f"Retrieved {len(channels)} channels")
-            
-            if not channels:
-                return "No channels found"
-            
-            channel_list = []
-            for channel in channels:
-                channel_list.append(f"- {channel.get('name', 'N/A')} (ID: {channel.get('_id', 'N/A')})")
-            
-            return "Available channels:\n" + "\n".join(channel_list)
-        else:
-            error_msg = result.get('error', 'Unknown error')
-            main_logger.error(f"Failed to list channels: {error_msg}")
-            return f"Failed to list channels: {error_msg}"
+        channels = await fetch_all("channels.list", "channels")
+        main_logger.info(f"Retrieved {len(channels)} channels")
+        channels = [c for c in channels if matches(name, c.get('name'), c.get('fname'))]
+
+        if not channels:
+            return "No channels found"
+
+        channel_list = []
+        for channel in channels:
+            channel_list.append(f"- {channel.get('name', 'N/A')} (ID: {channel.get('_id', 'N/A')})")
+
+        return "Available channels:\n" + "\n".join(channel_list)
     except Exception as e:
         main_logger.error(f"Error listing channels: {str(e)}")
         return f"Error listing channels: {str(e)}"
 
 @mcp.tool()
-async def list_all_rooms() -> str:
-    """List all rooms (channels and groups) available to the user."""
-    main_logger.info("list_all_rooms called")
+async def list_all_rooms(name: str | None = None) -> str:
+    """List all rooms (channels and groups) available to the user.
+
+    Args:
+        name: Optional case-insensitive substring to filter rooms by name
+    """
+    main_logger.info(f"list_all_rooms called, name filter: {name}")
     
     if not rocket_client:
         main_logger.error("RocketChat client not initialized")
         return "RocketChat client not initialized"
     
     try:
-        # Get channels
-        channels_result = await rocket_client.async_request("GET", "channels.list")
-        # Get groups
-        groups_result = await rocket_client.async_request("GET", "groups.list")
-        
+        channels = await fetch_all("channels.list", "channels")
+        main_logger.info(f"Retrieved {len(channels)} channels")
+        groups = await fetch_all("groups.list", "groups")
+        main_logger.info(f"Retrieved {len(groups)} groups")
+
         all_rooms = []
-        
-        if channels_result.get('success') and 'channels' in channels_result:
-            channels_count = len(channels_result['channels'])
-            main_logger.info(f"Retrieved {channels_count} channels")
-            for channel in channels_result['channels']:
+        for channel in channels:
+            if matches(name, channel.get('name'), channel.get('fname')):
                 all_rooms.append(f"[Channel] {channel.get('name', 'N/A')} (ID: {channel.get('_id', 'N/A')})")
-        
-        if groups_result.get('success') and 'groups' in groups_result:
-            groups_count = len(groups_result['groups'])
-            main_logger.info(f"Retrieved {groups_count} groups")
-            for group in groups_result['groups']:
+        for group in groups:
+            if matches(name, group.get('name'), group.get('fname')):
                 all_rooms.append(f"[Group] {group.get('name', 'N/A')} (ID: {group.get('_id', 'N/A')})")
-        
+
         main_logger.info(f"Total rooms found: {len(all_rooms)}")
         
         if not all_rooms:
